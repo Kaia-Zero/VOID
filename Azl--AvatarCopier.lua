@@ -1311,42 +1311,39 @@ loadButton.MouseButton1Click:Connect(function()
 end)
 
 -- AzL เปลี่ยนชุดของ Character หลังผู้เล่นกดเข้า Team
--- ใช้ event ของ Team แทนการตรวจวน เพื่อไม่ให้ตัวละครสลับไปมา
+-- รวม Team/TeamColor ที่ยิงติดกันให้เป็นคำขอเดียว และโหลดคืนเพียง 1 รอบ
+local teamRestoreScheduled = false
 local function restoreAfterTeamChange()
     teamRestoreSerial += 1
-    local mySerial = teamRestoreSerial
-    task.spawn(function()
-        -- AzL เปลี่ยนชุดอีกครั้งตอนเริ่ม Flow จึงใช้ช่วงเวลาจำกัด 3 รอบ
-        -- ไม่ตรวจวนถาวร เพื่อไม่ให้ Character สลับไปมา
-        local delays = { 1.0, 2.0, 2.5 }
-        local lastError = nil
-        for pass, delay in ipairs(delays) do
-            task.wait(delay)
-            if mySerial ~= teamRestoreSerial or not activeUserId or not activeDescription then return end
+    if teamRestoreScheduled then return end
+    teamRestoreScheduled = true
+    task.delay(0.35, function()
+        teamRestoreScheduled = false
+        local mySerial = teamRestoreSerial
+        task.wait(1.25) -- รอให้ AzL ใส่ชุด/จัด Flow เสร็จก่อน
+        if mySerial ~= teamRestoreSerial or not activeUserId or not activeDescription then return end
 
-            local char = LocalPlayer.Character
-            local humanoid = char and char:FindFirstChildOfClass("Humanoid")
-            if not char or not humanoid then return end
-            local started = os.clock()
-            while respawnLoadBusy and os.clock() - started < 3 do task.wait(0.1) end
-            if mySerial ~= teamRestoreSerial or respawnLoadBusy then return end
-            if char ~= LocalPlayer.Character or not char.Parent then return end
+        local char = LocalPlayer.Character
+        local humanoid = char and char:FindFirstChildOfClass("Humanoid")
+        if not char or not humanoid then return end
+        local started = os.clock()
+        while respawnLoadBusy and os.clock() - started < 3 do task.wait(0.1) end
+        if mySerial ~= teamRestoreSerial or respawnLoadBusy then return end
+        if char ~= LocalPlayer.Character or not char.Parent then return end
 
-            respawnLoadBusy = true
-            activeToken += 1
-            local token = activeToken
-            waitForAppearanceSettled(char, 1.5, 0.2)
-            local ok, err = applyAvatarBypass(activeUserId, char, activeDescription, token, true)
-            respawnLoadBusy = false
-            if not ok then lastError = err end
-            if ok then print("[Nexara] Team/Flow restore pass " .. tostring(pass)) end
-        end
-        if not systemState.guiDestroyed and statusLabel and statusLabel.Parent then
-            if lastError then
-                statusLabel.Text = "โหลดชุดหลังเข้า Team/Flow ไม่สำเร็จ: " .. tostring(lastError)
-            else
+        respawnLoadBusy = true
+        activeToken += 1
+        local token = activeToken
+        waitForAppearanceSettled(char, 1.5, 0.2)
+        local ok, err = applyAvatarBypass(activeUserId, char, activeDescription, token, true)
+        respawnLoadBusy = false
+        if ok then
+            print("[Nexara] Team/Flow restored copied Avatar once")
+            if not systemState.guiDestroyed and statusLabel and statusLabel.Parent then
                 statusLabel.Text = "เข้า Team/Flow แล้ว - โหลดชุดเดิมกลับมาแล้ว"
             end
+        elseif not systemState.guiDestroyed and statusLabel and statusLabel.Parent then
+            statusLabel.Text = "โหลดชุดหลังเข้า Team/Flow ไม่สำเร็จ: " .. tostring(err or "ไม่ทราบสาเหตุ")
         end
     end)
 end
@@ -1417,13 +1414,13 @@ local function handleCharacterReady(char)
             -- หลังเกิดใหม่เกมอาจใส่ชุดของผู้เล่นเองทับทีหลัง (ร่างกาย/สี/เสื้อผ้า) แม้ accessory จะครบ
             -- จึงตรวจทั้ง accessory + ร่างกาย + เสื้อผ้า แล้วโหลดซ้ำจนกว่าจะนิ่ง (สูงสุด 3 รอบ)
             local passes = 0
-            while passes < 3 do
+            while passes < 1 do
                 if myToken ~= activeToken or char ~= LocalPlayer.Character or not char.Parent then
                     applyErr = "ตัวละครเปลี่ยนระหว่างโหลด"
                     break
                 end
                 passes += 1
-                ok, applyErr = applyAvatarBypass(activeUserId, char, savedRespawnDescription, myToken, passes >= 2)
+                ok, applyErr = applyAvatarBypass(activeUserId, char, savedRespawnDescription, myToken, passes >= 1)
                 if not ok then break end
                 if not savedRespawnDescription then break end
                 -- ถ้าตัวเช็ก GetAppliedDescription ฟ้องว่าไม่ตรงทันทีหลังเราใส่เอง = เกมนี้ใช้ตัวเช็กนี้ไม่ได้ ปิดไว้
