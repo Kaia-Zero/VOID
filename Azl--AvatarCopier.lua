@@ -17,22 +17,50 @@ local systemState = { guiDestroyed = false }
 local isBypassActive = false
 
 -- ==========================================
--- 🔥 BYPASS HOOK (Anti-Reset Scale)
+-- RE-EXECUTION GUARD
+-- รันสคริปต์ซ้ำ: ยกเลิกอินสแตนซ์เก่าก่อน (connections + hook state)
+-- ไม่งั้นอินสแตนซ์เก่ายัง apply ชุดซ้อนตอนรีสปอว์น และ hook เก่าจะบล็อก Scale ค้างตลอด
 -- ==========================================
+local genv = (getgenv and getgenv()) or _G
+local connections = {}
+local function track(conn)
+    connections[#connections + 1] = conn
+    return conn
+end
+
+if genv.__AvatarCopierCleanup then pcall(genv.__AvatarCopierCleanup) end
+genv.__AvatarCopierCleanup = function()
+    systemState.guiDestroyed = true
+    isBypassActive = false
+    activeToken += 1
+    for _, conn in ipairs(connections) do pcall(function() conn:Disconnect() end) end
+    table.clear(connections)
+end
+-- hook ตัวเดียวถามสถานะจากอินสแตนซ์ล่าสุดผ่านฟังก์ชันนี้
+genv.__AvatarCopierBypassCheck = function() return isBypassActive end
+
+-- ==========================================
+-- BYPASS HOOK (Anti-Reset Scale) - ติดตั้งครั้งเดียวต่อเซสชัน
+-- ==========================================
+local SCALE_KEYS = {
+    HeightScale = true, WidthScale = true, DepthScale = true, HeadScale = true,
+    BodyTypeScale = true, ProportionScale = true, BodyProportionScale = true,
+}
 pcall(function()
-    if hookmetamethod and checkcaller then
-        local oldNewIndex
-        oldNewIndex = hookmetamethod(game, "__newindex", function(self, key, value)
-            if isBypassActive and not checkcaller() and typeof(self) == "Instance" and self:IsA("Humanoid") then
-                if key == "HeightScale" or key == "WidthScale" or key == "DepthScale" 
-                or key == "HeadScale" or key == "BodyTypeScale" or key == "ProportionScale" 
-                or key == "BodyProportionScale" then
-                    return
-                end
+    if genv.__AvatarCopierHookInstalled then return end
+    if not (hookmetamethod and checkcaller) then return end
+    local oldNewIndex
+    oldNewIndex = hookmetamethod(game, "__newindex", function(self, key, value)
+        -- เช็ก key ก่อน เพื่อไม่ให้ทุกการเขียน property ในเกมต้องผ่าน IsA/checkcaller
+        if SCALE_KEYS[key] then
+            local isActive = genv.__AvatarCopierBypassCheck
+            if isActive and isActive() and not checkcaller() and typeof(self) == "Instance" and self:IsA("Humanoid") then
+                return
             end
-            return oldNewIndex(self, key, value)
-        end)
-    end
+        end
+        return oldNewIndex(self, key, value)
+    end)
+    genv.__AvatarCopierHookInstalled = true
 end)
 
 -- ==========================================
@@ -272,7 +300,10 @@ end
 -- ==========================================
 -- HELPERS
 -- ==========================================
-local function trimName(s) return tostring(s or ""):gsub("^%s+", ""):gsub("%s+$", "") end
+local function trimName(s)
+    local trimmed = tostring(s or ""):gsub("^%s+", ""):gsub("%s+$", "")
+    return trimmed
+end
 
 local function extractWeldMeta(acc)
     local handle = acc and acc:FindFirstChild("Handle")
@@ -286,6 +317,7 @@ end
 
 local function cloneSanitizedAccessory(source)
     local clone = source:Clone()
+    if not clone then return nil end   -- Archivable=false
     for _, obj in ipairs(clone:GetDescendants()) do
         if obj:IsA("LuaSourceContainer") then pcall(function() obj:Destroy() end)
         elseif obj:IsA("BasePart") then
@@ -296,6 +328,7 @@ local function cloneSanitizedAccessory(source)
 end
 
 local function attachAccessory(acc, meta, char)
+    if not acc then return end
     local handle = acc:FindFirstChild("Handle")
     if handle then
         for _, obj in ipairs(handle:GetChildren()) do
@@ -617,9 +650,11 @@ local function restoreMissingAccessoriesFromDescription(desc, char, force)
     for _, obj in ipairs(sourceModel:GetChildren()) do
         if obj:IsA("Accessory") and not existing[obj.Name] then
             local accessory = cloneSanitizedAccessory(obj)
-            local added = pcall(function() humanoid:AddAccessory(accessory) end)
-            if added then addedCount += 1 end
-            if not added and accessory.Parent then accessory:Destroy() end
+            if accessory then
+                local added = pcall(function() humanoid:AddAccessory(accessory) end)
+                if added then addedCount += 1 end
+                if not added and accessory.Parent then accessory:Destroy() end
+            end
         end
     end
     sourceModel:Destroy()
@@ -1086,7 +1121,7 @@ title.InputBegan:Connect(function(event)
         dragging = true; dragStart = event.Position; startPosition = main.Position
     end
 end)
-UserInputService.InputChanged:Connect(function(event)
+track(UserInputService.InputChanged:Connect(function(event)
     if systemState.guiDestroyed then return end
     if dragging and (event.UserInputType == Enum.UserInputType.MouseMovement or event.UserInputType == Enum.UserInputType.Touch) then
         local delta = event.Position - dragStart
@@ -1094,10 +1129,10 @@ UserInputService.InputChanged:Connect(function(event)
             main.Position = UDim2.new(startPosition.X.Scale, startPosition.X.Offset + delta.X, startPosition.Y.Scale, startPosition.Y.Offset + delta.Y)
         end
     end
-end)
-UserInputService.InputEnded:Connect(function(event)
+end))
+track(UserInputService.InputEnded:Connect(function(event)
     if event.UserInputType == Enum.UserInputType.MouseButton1 or event.UserInputType == Enum.UserInputType.Touch then dragging = false end
-end)
+end))
 
 -- ===== save slots (choose which slot to SAVE into / LOAD from) =====
 local selectedSlot = 1
@@ -1233,7 +1268,8 @@ copyButton.MouseButton1Click:Connect(function()
     if value == "" then statusLabel.Text = "กรุณาใส่ชื่อหรือ UserId"; return end
     copyButton.Text = "LOADING..."
     task.spawn(function()
-        copyAvatar(value, function(message) if statusLabel and statusLabel.Parent then statusLabel.Text = message end end)
+        local okCopy, errCopy = pcall(copyAvatar, value, function(message) if statusLabel and statusLabel.Parent then statusLabel.Text = message end end)
+        if not okCopy and statusLabel and statusLabel.Parent then statusLabel.Text = "คัดลอกไม่สำเร็จ: " .. tostring(errCopy) end
         if activeUserId then preloadDescription(activeUserId) end
         if copyButton and copyButton.Parent then copyButton.Text = "COPY" end
     end)
@@ -1335,8 +1371,9 @@ local function restoreAfterTeamChange()
         activeToken += 1
         local token = activeToken
         waitForAppearanceSettled(char, 1.5, 0.2)
-        local ok, err = applyAvatarBypass(activeUserId, char, activeDescription, token, true)
+        local okCall, ok, err = pcall(applyAvatarBypass, activeUserId, char, activeDescription, token, true)
         respawnLoadBusy = false
+        if not okCall then ok, err = false, ok end
         if ok then
             print("[Nexara] Team/Flow restored copied Avatar once")
             if not systemState.guiDestroyed and statusLabel and statusLabel.Parent then
@@ -1348,8 +1385,8 @@ local function restoreAfterTeamChange()
     end)
 end
 
-LocalPlayer:GetPropertyChangedSignal("Team"):Connect(restoreAfterTeamChange)
-LocalPlayer:GetPropertyChangedSignal("TeamColor"):Connect(restoreAfterTeamChange)
+track(LocalPlayer:GetPropertyChangedSignal("Team"):Connect(restoreAfterTeamChange))
+track(LocalPlayer:GetPropertyChangedSignal("TeamColor"):Connect(restoreAfterTeamChange))
 
 local function showDestroyConfirm() confirmOverlay.Visible = true; confirmBox.Visible = true end
 local function hideDestroyConfirm() confirmOverlay.Visible = false; confirmBox.Visible = false end
@@ -1397,7 +1434,7 @@ local function handleCharacterReady(char)
         if myToken ~= activeToken then return end
         if not char.Parent then return end
         if char ~= LocalPlayer.Character or snapshotCharacter == char then return end
-        if not baselineSnapshot then baselineSnapshot = captureSnapshot(char) end
+        if not baselineSnapshot then pcall(function() baselineSnapshot = captureSnapshot(char) end) end
         snapshotCharacter = char
         if activeUserId then
             if myToken ~= activeToken then return end
@@ -1420,7 +1457,8 @@ local function handleCharacterReady(char)
                     break
                 end
                 passes += 1
-                ok, applyErr = applyAvatarBypass(activeUserId, char, savedRespawnDescription, myToken, passes >= 1)
+                local okCall, r1, r2 = pcall(applyAvatarBypass, activeUserId, char, savedRespawnDescription, myToken, passes >= 1)
+                if okCall then ok, applyErr = r1, r2 else ok, applyErr = false, r1 end
                 if not ok then break end
                 if not savedRespawnDescription then break end
                 -- ถ้าตัวเช็ก GetAppliedDescription ฟ้องว่าไม่ตรงทันทีหลังเราใส่เอง = เกมนี้ใช้ตัวเช็กนี้ไม่ได้ ปิดไว้
@@ -1481,12 +1519,12 @@ end
 if LocalPlayer.Character then
     local char = LocalPlayer.Character
     if char:FindFirstChildOfClass("Humanoid") then
-        if not baselineSnapshot then baselineSnapshot = captureSnapshot(char) end
+        if not baselineSnapshot then pcall(function() baselineSnapshot = captureSnapshot(char) end) end
         snapshotCharacter = char
     end
 end
 
-LocalPlayer.CharacterAdded:Connect(handleCharacterReady)
+track(LocalPlayer.CharacterAdded:Connect(handleCharacterReady))
 
 task.spawn(function()
     if not autoLoadEnabled then return end
