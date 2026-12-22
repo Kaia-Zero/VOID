@@ -12,6 +12,8 @@ local activeDescription = nil
 local respawnLoadBusy = false
 local teamRestoreSerial = 0
 local waitForAppearanceSettled
+local armAppearanceGuard                       -- defined below (Outfit Guard)
+local appearanceGuard = { suspended = 0, enabled = true, keepAlive = false, lastFallback = false, fastUntil = 0 }      -- shared state for the Outfit Guard
 
 local systemState = { guiDestroyed = false }
 local isBypassActive = false
@@ -31,6 +33,7 @@ end
 if genv.__AvatarCopierCleanup then pcall(genv.__AvatarCopierCleanup) end
 genv.__AvatarCopierCleanup = function()
     systemState.guiDestroyed = true
+    systemState.dead = true
     isBypassActive = false
     activeToken += 1
     for _, conn in ipairs(connections) do pcall(function() conn:Disconnect() end) end
@@ -627,6 +630,29 @@ local function appearanceMatches(desc, char, checkApplied)
     return true
 end
 
+-- สร้างโมเดลชุดจาก Description แค่ครั้งเดียวต่อชุด (ขั้นนี้โหลดแอสเซ็ตและช้าที่สุด)
+-- ครั้งต่อไปโคลนจากแม่แบบที่เก็บไว้ ทำให้ใส่ชุดตอน Flow เร็วขึ้นมาก
+local outfitModelCache = setmetatable({}, { __mode = "k" }) -- desc -> { [RigType] = แม่แบบ }
+local function createOutfitModel(desc, rigType)
+    local perDesc = outfitModelCache[desc]
+    if not perDesc then
+        perDesc = {}
+        outfitModelCache[desc] = perDesc
+    end
+    local template = (genv.AvatarCopierNoModelCache ~= true) and perDesc[rigType] or nil
+    if template then
+        local okClone, clone = pcall(function() return template:Clone() end)
+        if okClone and clone then return clone end
+        perDesc[rigType] = nil
+    end
+    local model = Players:CreateHumanoidModelFromDescription(desc, rigType)
+    if model then
+        local okTpl, tpl = pcall(function() return model:Clone() end)
+        if okTpl and tpl then perDesc[rigType] = tpl end
+    end
+    return model
+end
+
 local function restoreMissingAccessoriesFromDescription(desc, char, force)
     if not desc or not char then return 0 end
     local humanoid = char:FindFirstChildOfClass("Humanoid")
@@ -638,7 +664,7 @@ local function restoreMissingAccessoriesFromDescription(desc, char, force)
     -- สร้างโมเดลชั่วคราวจาก Description แล้วให้ Humanoid:AddAccessory
     -- จัด Attachment เอง แทนการคำนวณ Weld ด้วยมือ
     local ok, sourceModel = pcall(function()
-        return Players:CreateHumanoidModelFromDescription(desc, humanoid.RigType)
+        return createOutfitModel(desc, humanoid.RigType)
     end)
     if not ok or not sourceModel then return 0 end
 
@@ -677,7 +703,7 @@ end
 -- ==========================================
 -- 🔥 BYPASS APPLY CORE
 -- ==========================================
-local function applyAvatarBypass(userId, char, savedDescription, operationToken, forceReset)
+local function applyAvatarBypassCore(userId, char, savedDescription, operationToken, forceReset, skipWipe)
     if not userId or not char then return false, "ค่าไม่ถูกต้อง" end
     local token = operationToken or activeToken
     local function stillCurrent()
@@ -698,10 +724,11 @@ local function applyAvatarBypass(userId, char, savedDescription, operationToken,
     -- หลุดไป fallback บ่อย และ accessories/attachments ถูกสร้างไม่ครบ
     local descClone = desc:Clone()
     local applySuccess = false
+    appearanceGuard.lastFallback = false
     -- ปิด hook ชั่วคราว เพราะ ApplyDescription จะเขียนค่า scale และ
     -- สร้าง Attachment จากฝั่ง engine ถ้าบล็อกระหว่างนี้ R15 จะลอย/เพี้ยน
     isBypassActive = false
-    if savedDescription then
+    if savedDescription and not skipWipe then
         -- เกมบางเกมใช้ตัวละครหลักของผู้เล่นเป็นต้นแบบ และจะเติม
         -- Hair/Accessory เดิมกลับหลังเคลียร์ด้วยการ Destroy อย่างเดียว
         -- จึงต้องสั่ง Humanoid ของตัวละครหลักให้ Apply Description ว่างก่อน
@@ -745,7 +772,7 @@ local function applyAvatarBypass(userId, char, savedDescription, operationToken,
         end
     end)
     local useReset = (forceReset == true) or (savedDescription ~= nil)
-    pcall(function()
+    local okApply, applyErrMsg = pcall(function()
         if useReset then
             -- ApplyDescriptionReset ใช้กับ Rig ของ Character ปัจจุบัน
             -- เพื่อแทนที่ Avatar หลัก/Attachment เดิมทั้งชุด
@@ -769,9 +796,10 @@ local function applyAvatarBypass(userId, char, savedDescription, operationToken,
 
     -- 🚀 TECHNIQUE 2: Fallback (ถ้า ApplyDescription ใช้งานไม่ได้)
     if not applySuccess then
-        print("[Nexara] ApplyDescription failed. Using Fallback with Attachment Fix...")
+        appearanceGuard.lastFallback = true
+        print("[Nexara] ApplyDescription failed (" .. tostring(applyErrMsg) .. "). Using Fallback with Attachment Fix...")
         local modelSuccess, sourceModel = pcall(function()
-            return Players:CreateHumanoidModelFromDescription(desc, humanoid.RigType)
+            return createOutfitModel(desc, humanoid.RigType)
         end)
         if modelSuccess and sourceModel then
             local copiedOk = pcall(function()
@@ -825,6 +853,17 @@ local function applyAvatarBypass(userId, char, savedDescription, operationToken,
     task.delay(1.0, forceScales)
 
     return applySuccess
+end
+
+-- ห่อ apply core: ระหว่างใส่ชุดให้ Outfit Guard หยุดฟังเหตุการณ์ชั่วคราว
+-- ใส่สำเร็จแล้วค่อยเริ่มเฝ้าชุดใหม่ (เกมอาจใส่ชุดเดิมทับทีหลังตอนเข้า Flow)
+local function applyAvatarBypass(userId, char, savedDescription, operationToken, forceReset, skipWipe)
+    appearanceGuard.suspended = appearanceGuard.suspended + 1
+    local okCall, result, reason = pcall(applyAvatarBypassCore, userId, char, savedDescription, operationToken, forceReset, skipWipe)
+    appearanceGuard.suspended = math.max(0, appearanceGuard.suspended - 1)
+    if not okCall then return false, result end
+    if result and armAppearanceGuard then pcall(armAppearanceGuard, char) end
+    return result, reason
 end
 
 -- ==========================================
@@ -926,8 +965,8 @@ if not gui.Parent then gui.Parent = LocalPlayer:WaitForChild("PlayerGui") end
 
 local main = Instance.new("Frame")
 main.Name = "Main"
-main.Size = UDim2.new(0, 280, 0, 390)
-main.Position = UDim2.new(0.5, -140, 0.5, -179)
+main.Size = UDim2.new(0, 280, 0, 446)
+main.Position = UDim2.new(0.5, -140, 0.5, -207)
 main.BackgroundColor3 = Color3.fromRGB(25, 25, 32)
 main.BorderSizePixel = 0
 main.Parent = gui
@@ -996,7 +1035,7 @@ autoLoadCorner.Parent = autoLoadButton
 
 local destroyButton = Instance.new("TextButton")
 destroyButton.Size = UDim2.new(0.94, 0, 0, 26)
-destroyButton.Position = UDim2.new(0.03, 0, 0, 264)
+destroyButton.Position = UDim2.new(0.03, 0, 0, 322)
 destroyButton.BackgroundColor3 = Color3.fromRGB(120, 40, 40)
 destroyButton.Text = "🗑 DESTROY GUI"
 destroyButton.TextColor3 = Color3.new(1, 1, 1)
@@ -1009,7 +1048,7 @@ destroyCorner.Parent = destroyButton
 
 local savedInfoLabel = Instance.new("TextLabel")
 savedInfoLabel.Size = UDim2.new(1, -20, 0, 16)
-savedInfoLabel.Position = UDim2.new(0, 10, 0, 296)
+savedInfoLabel.Position = UDim2.new(0, 10, 0, 354)
 savedInfoLabel.BackgroundTransparency = 1
 savedInfoLabel.Text = "💾 กำลังโหลดข้อมูล..."
 savedInfoLabel.TextColor3 = Color3.fromRGB(150, 190, 160)
@@ -1020,7 +1059,7 @@ savedInfoLabel.Parent = main
 
 local statusLabel = Instance.new("TextLabel")
 statusLabel.Size = UDim2.new(1, -20, 0, 68)
-statusLabel.Position = UDim2.new(0, 10, 0, 316)
+statusLabel.Position = UDim2.new(0, 10, 0, 374)
 statusLabel.BackgroundTransparency = 1
 statusLabel.Text = "พร้อมใช้งาน"
 statusLabel.TextColor3 = Color3.fromRGB(180, 180, 190)
@@ -1385,8 +1424,623 @@ local function restoreAfterTeamChange()
     end)
 end
 
-track(LocalPlayer:GetPropertyChangedSignal("Team"):Connect(restoreAfterTeamChange))
-track(LocalPlayer:GetPropertyChangedSignal("TeamColor"):Connect(restoreAfterTeamChange))
+-- (เดิมเข้า Team แล้วรอ ~1.6-3 วินาทีก่อนใส่ชุด: เปลี่ยนไปใช้ทางเร็วใน FLOW HELPER แทน restoreAfterTeamChange ไม่ถูกเรียกแล้ว)
+
+-- ==========================================
+-- FLOW HELPER
+-- 1) โชว์ % ของแถบ Flow ในเมนูนี้
+-- 2) AUTO FLOW: เปิด Flow ให้เองเฉพาะตอนแถบเต็มจริง ("Click me to activate")
+--    กดปุ่ม G ผ่าน VirtualInputManager (ทั้งคอมและมือถือ) อ่านค่าจาก state.flow ของเกม
+--    (กดตอนยังไม่เต็มเกมจะรีเซ็ตเอง จึงไม่กดก่อนเด็ดขาด)
+-- 3) หลัง Flow เปิด (กดเองหรือสคริปต์กด) จะโหลดชุดที่คัดลอกไว้กลับ 1 ครั้ง
+-- แถบ Flow ถูกหาแบบเดาจากข้อความ (เช่น "99%" / "Click me to activate") ใน PlayerGui
+-- ถ้าหาไม่เจอ ตั้ง getgenv().AvatarCopierFlowPath = "PlayerGui.xxx.yyy" (ข้อความของแถบ) เองได้
+-- ==========================================
+do
+    local RunService = game:GetService("RunService")
+    local GuiService = game:GetService("GuiService")
+    local POLL = 0.1
+    local CLICK_COOLDOWN = 8
+
+    local flowLabel = Instance.new("TextLabel")
+    flowLabel.Name = "FlowStatus"
+    flowLabel.Size = UDim2.new(0.94, 0, 0, 20)
+    flowLabel.Position = UDim2.new(0.03, 0, 0, 262)
+    flowLabel.BackgroundColor3 = Color3.fromRGB(34, 34, 44)
+    flowLabel.Text = "FLOW: กำลังหาแถบ..."
+    flowLabel.TextColor3 = Color3.fromRGB(190, 190, 200)
+    flowLabel.TextSize = 12
+    flowLabel.Font = Enum.Font.GothamBold
+    flowLabel.Parent = main
+    local flowCorner = Instance.new("UICorner")
+    flowCorner.CornerRadius = UDim.new(0, 6)
+    flowCorner.Parent = flowLabel
+
+    local function makeToggle(name, xScale)
+        local b = Instance.new("TextButton")
+        b.Name = name
+        b.Size = UDim2.new(0.46, 0, 0, 26)
+        b.Position = UDim2.new(xScale, 0, 0, 288)
+        b.TextColor3 = Color3.new(1, 1, 1)
+        b.TextSize = 11
+        b.Font = Enum.Font.GothamBold
+        b.Parent = main
+        local c = Instance.new("UICorner")
+        c.CornerRadius = UDim.new(0, 7)
+        c.Parent = b
+        return b
+    end
+    local autoFlowButton = makeToggle("AutoFlow", 0.03)
+    local guardButton = makeToggle("GuardToggle", 0.51)
+
+    local autoFlow = false
+    local function paintToggles()
+        autoFlowButton.Text = autoFlow and "AUTO FLOW: ON" or "AUTO FLOW: OFF"
+        autoFlowButton.BackgroundColor3 = autoFlow and Color3.fromRGB(52, 140, 88) or Color3.fromRGB(70, 70, 82)
+        guardButton.Text = appearanceGuard.enabled and "OUTFIT GUARD: ON" or "OUTFIT GUARD: OFF"
+        guardButton.BackgroundColor3 = appearanceGuard.enabled and Color3.fromRGB(52, 140, 88) or Color3.fromRGB(70, 70, 82)
+    end
+    paintToggles()
+    track(autoFlowButton.MouseButton1Click:Connect(function()
+        autoFlow = not autoFlow
+        paintToggles()
+        statusLabel.Text = autoFlow and "เปิด Auto Flow: จะกดเปิด Flow ให้เมื่อแถบเต็มเท่านั้น แล้วโหลดชุดที่คัดลอกกลับ"
+            or "ปิด Auto Flow แล้ว"
+    end))
+    track(guardButton.MouseButton1Click:Connect(function()
+        appearanceGuard.enabled = not appearanceGuard.enabled
+        paintToggles()
+        statusLabel.Text = appearanceGuard.enabled and "เปิด Outfit Guard แล้ว" or "ปิด Outfit Guard แล้ว (ยังโหลดชุดใหม่ตอนเข้า Team/Flow ตามเดิม)"
+    end))
+
+    local function cleanText(t)
+        local s = tostring(t or "")
+        s = s:gsub("<[^>]+>", "")
+        s = s:gsub("^%s+", "")
+        s = s:gsub("%s+$", "")
+        return s
+    end
+    local function parsePercent(t)
+        local n = cleanText(t):match("^(%d+%.?%d*)%s*%%$")
+        return n and tonumber(n) or nil
+    end
+    local function isActivateText(t)
+        return cleanText(t):lower():find("activate", 1, true) ~= nil
+    end
+
+    local function playerGui() return LocalPlayer:FindFirstChildOfClass("PlayerGui") end
+
+    local function resolvePath(path)
+        local node = game
+        for part in tostring(path):gmatch("[^%.]+") do
+            if part ~= "game" then
+                node = node and node:FindFirstChild(part)
+            end
+        end
+        return node ~= game and node or nil
+    end
+
+    local function nameHas(inst, word)
+        local p, root = inst, playerGui()
+        for _ = 1, 8 do
+            if not p or p == root then break end
+            if p.Name:lower():find(word, 1, true) then return true end
+            p = p.Parent
+        end
+        return false
+    end
+    local function nearbyTextHas(inst, word)
+        local p = inst.Parent
+        for _ = 1, 4 do
+            if not p or p == playerGui() then break end
+            for _, d in ipairs(p:GetDescendants()) do
+                if (d:IsA("TextLabel") or d:IsA("TextButton")) and d ~= inst
+                    and cleanText(d.Text):lower():find(word, 1, true) then
+                    return true
+                end
+            end
+            p = p.Parent
+        end
+        return false
+    end
+
+    local flowLabelInst = nil
+    local lastScan, printedMiss = 0, false
+
+    local function findFlowLabel()
+        local manual = genv.AvatarCopierFlowPath
+        if type(manual) == "string" and manual ~= "" then
+            local node = resolvePath(manual)
+            if node and (node:IsA("TextLabel") or node:IsA("TextButton")) then return node end
+        end
+        local root = playerGui()
+        if not root then return nil end
+        -- ตำแหน่งจริงจาก Dex: PlayerGui.Hotbar.MagicHealth.Health.flowCharge (TextLabel ของแถบ Flow)
+        local exact = root:FindFirstChild("flowCharge", true)
+        if exact and (exact:IsA("TextLabel") or exact:IsA("TextButton")) then
+            return exact
+        end
+        local best, bestScore, seen = nil, 0, {}
+        for _, d in ipairs(root:GetDescendants()) do
+            if (d:IsA("TextLabel") or d:IsA("TextButton")) and d.Visible then
+                local t = d.Text
+                local score = 0
+                if parsePercent(t) then
+                    if nameHas(d, "flow") then score = score + 5 end
+                    if nearbyTextHas(d, "flow") then score = score + 3 end
+                    if d.AbsoluteSize.X >= 120 then score = score + 1 end
+                end
+                if score > 0 then
+                    seen[#seen + 1] = { inst = d, score = score }
+                    if score > bestScore then best, bestScore = d, score end
+                end
+            end
+        end
+        if bestScore >= 4 then return best end
+        if not printedMiss then
+            printedMiss = true
+            print("[Nexara] Flow bar not found. Percent-like texts seen:")
+            for i, c in ipairs(seen) do
+                if i > 12 then break end
+                print("   ", c.inst:GetFullName(), "=", cleanText(c.inst.Text), "score", c.score)
+            end
+        end
+        return nil
+    end
+
+    -- เลือกเป้ากดให้แคบที่สุด: ตัว label เอง > ปุ่มที่ชื่อมีคำว่า flow ในกรอบแถบเดียวกัน > กรอบแถบ (แตะกลางแถบ)
+    -- ห้ามไล่หาปุ่มกว้างกว่านี้ เพราะจะไปโดนปุ่มสกิลใน Hotbar
+    local function findClickTarget(label)
+        if label:IsA("GuiButton") then return label end
+        local bar = label.Parent
+        if bar and bar:IsA("GuiButton") then return bar end
+        if bar then
+            for _, d in ipairs(bar:GetDescendants()) do
+                if d:IsA("GuiButton") and d.Visible and d.AbsoluteSize.X > 0 and d.Name:lower():find("flow", 1, true) then
+                    return d
+                end
+            end
+            if bar:IsA("GuiObject") then return bar end
+        end
+        return label
+    end
+
+    local function hasConnections(signal)
+        if not getconnections then return nil end
+        local ok, list = pcall(getconnections, signal)
+        return ok and type(list) == "table" and #list > 0
+    end
+
+    local function clickGui(target)
+        if target:IsA("GuiButton") then
+            -- เรียกสัญญาณเดียวเท่านั้น (กันกดซ้ำสองรอบจนเปิดแล้วปิด)
+            local order = { "Activated", "MouseButton1Click" }
+            if hasConnections(target.MouseButton1Click) and not hasConnections(target.Activated) then
+                order = { "MouseButton1Click" }
+            end
+            for _, sigName in ipairs(order) do
+                if hasConnections(target[sigName]) ~= false and firesignal then
+                    if pcall(firesignal, target[sigName]) then return true, sigName end
+                end
+            end
+            if getconnections then
+                for _, sigName in ipairs(order) do
+                    local ok, list = pcall(getconnections, target[sigName])
+                    if ok and type(list) == "table" and #list > 0 then
+                        for _, c in ipairs(list) do pcall(function() c:Fire() end) end
+                        return true, sigName
+                    end
+                end
+            end
+        end
+        -- สำรอง: แตะที่กลางปุ่มด้วย VirtualInputManager
+        local okTap = pcall(function()
+            local vim = game:GetService("VirtualInputManager")
+            local pos = target.AbsolutePosition + target.AbsoluteSize / 2
+            local inset = GuiService:GetGuiInset()
+            vim:SendMouseButtonEvent(pos.X, pos.Y + inset.Y, 0, true, game, 1)
+            task.wait(0.05)
+            vim:SendMouseButtonEvent(pos.X, pos.Y + inset.Y, 0, false, game, 1)
+        end)
+        return okTap, "tap"
+    end
+
+    -- บนคอมเกมใช้ปุ่ม G เปิด Flow: กดปุ่มจริงผ่าน VirtualInputManager (สำรอง: keypress ของ executor)
+    local FLOW_KEY = Enum.KeyCode.G
+    local function pressFlowKey()
+        local okVim = pcall(function()
+            local vim = game:GetService("VirtualInputManager")
+            vim:SendKeyEvent(true, FLOW_KEY, false, game)
+            task.wait(0.04)
+            vim:SendKeyEvent(false, FLOW_KEY, false, game)
+        end)
+        if okVim then return true, "key G (VIM)" end
+        if keypress and keyrelease then
+            local okKp = pcall(function()
+                keypress(0x47)
+                task.wait(0.08)
+                keyrelease(0x47)
+            end)
+            if okKp then return true, "key G (keypress)" end
+        end
+        return false, "key G"
+    end
+
+
+    -- ==========================================
+    -- CUTSCENE DRESSER
+    -- ตัวละครในคัตซีน Flow น่าจะเป็นโมเดลที่เกมสร้างแยก (โคลน/ViewportFrame) ใช้ชุดเดิมของผู้เล่น
+    -- ตัวละครจริงเราใส่ชุดไปแล้วตั้งแต่กด แต่โคลนในคัตซีนไม่ใช่ตัวเดียวกัน จึงยังเห็นชุดเดิมจนคัตซีนจบ
+    -- หลัง Flow เปิด 10 วินาที: ถ้ามีโมเดลมี Humanoid โผล่ขึ้นมาและชื่อตรงกับผู้เล่น จะใส่ชุดที่คัดลอกให้
+    -- ทุกโมเดลที่เจอจะถูกพิมพ์ชื่อในคอนโซล ([Nexara] Cutscene model seen) เพื่อใช้ปรับให้ตรงเป้า
+    -- ถ้าอยากให้ใส่ทุกโมเดลที่เจอ (เสี่ยงโดน NPC): getgenv().AvatarCopierDressAllCutsceneModels = true
+    -- ==========================================
+    local CUTSCENE_WINDOW = 10
+    local cutsceneUntil = 0
+    local dressedClones = setmetatable({}, { __mode = "k" })
+    local reportedModels = 0
+
+    local function isMyClone(model)
+        local n = model.Name:lower()
+        if n == LocalPlayer.Name:lower() or n == LocalPlayer.DisplayName:lower() then return true end
+        local okAttr, uid = pcall(function() return model:GetAttribute("UserId") end)
+        return okAttr and uid == LocalPlayer.UserId
+    end
+
+    local function dressClone(model)
+        if dressedClones[model] then return end
+        local desc = activeDescription or (activeUserId and descriptionCache[activeUserId])
+        local hum = model:FindFirstChildOfClass("Humanoid")
+        if not desc then return end
+        local rig = hum and hum.RigType
+            or (model:FindFirstChild("UpperTorso") and Enum.HumanoidRigType.R15 or Enum.HumanoidRigType.R6)
+        dressedClones[model] = true
+        local okSrc, src = pcall(function()
+            return Players:CreateHumanoidModelFromDescription(desc, rig)
+        end)
+        if not okSrc or not src then
+            print("[Nexara] Cutscene dresser: could not build outfit model")
+            return
+        end
+        local okApply, errApply = pcall(applyModelAppearanceToChar, src, model)
+        pcall(function() src:Destroy() end)
+        print("[Nexara] Cutscene clone dressed:", model:GetFullName(), okApply and "OK" or tostring(errApply))
+    end
+
+    local function considerModel(model)
+        if not model or not model.Parent or not model:IsA("Model") then return end
+        if model == LocalPlayer.Character or Players:GetPlayerFromCharacter(model) then return end
+        if not model:FindFirstChildOfClass("Humanoid") then return end
+        if reportedModels < 12 then
+            reportedModels = reportedModels + 1
+            print("[Nexara] Cutscene model seen:", model:GetFullName())
+        end
+        if isMyClone(model) or genv.AvatarCopierDressAllCutsceneModels == true then
+            dressClone(model)
+        end
+    end
+
+    local function onAnyAdded(inst)
+        if os.clock() > cutsceneUntil or not activeUserId then return end
+        if not inst:IsA("Humanoid") then return end
+        local model = inst.Parent
+        task.defer(function()
+            task.wait(0.05)
+            pcall(considerModel, model)
+        end)
+    end
+
+    track(workspace.DescendantAdded:Connect(onAnyAdded))
+    task.spawn(function()
+        local pg = LocalPlayer:WaitForChild("PlayerGui", 10)
+        if pg and not systemState.dead then track(pg.DescendantAdded:Connect(onAnyAdded)) end
+    end)
+
+    -- ภาพเอฟเฟกต์เต็มจอ (ScreenGui ที่เปิดใหม่ / PostEffect / Frame เต็มจอ) ที่โผล่หลังกด Flow
+    local uiBefore = {}
+    local function snapshotUi()
+        local snap = {}
+        local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+        local cam = workspace.CurrentCamera
+        local vp = cam and cam.ViewportSize or Vector2.new(1920, 1080)
+        if pg then
+            for _, g in ipairs(pg:GetChildren()) do
+                if g:IsA("ScreenGui") and g.Enabled then snap[g] = true end
+            end
+            for _, d in ipairs(pg:GetDescendants()) do
+                if d:IsA("GuiObject") and d.Visible and d.AbsoluteSize.X >= vp.X * 0.9 and d.AbsoluteSize.Y >= vp.Y * 0.9 then
+                    local visibleFill = d.BackgroundTransparency < 0.95
+                        or (d:IsA("ImageLabel") and d.ImageTransparency < 0.95)
+                    if visibleFill then snap[d] = true end
+                end
+            end
+        end
+        for _, holder in ipairs({ game:GetService("Lighting"), cam }) do
+            if holder then
+                for _, e in ipairs(holder:GetChildren()) do
+                    if e:IsA("PostEffect") and e.Enabled then snap[e] = true end
+                end
+            end
+        end
+        return snap
+    end
+    local function diffUi(before)
+        local out = {}
+        for inst in pairs(snapshotUi()) do
+            if not before[inst] then out[#out + 1] = inst.ClassName .. " " .. inst:GetFullName() end
+        end
+        return out
+    end
+
+    -- สำรวจคัตซีน: กล้องจ้องอะไร / โมเดลตัวละครใดอยู่ใกล้กล้อง (ไม่จำเป็นต้องมี Humanoid)
+    local function surveyCutscene(tag)
+        local cam = workspace.CurrentCamera
+        if not cam then return end
+        local char = LocalPlayer.Character
+        local hidden, total = 0, 0
+        if char then
+            for _, p in ipairs(char:GetDescendants()) do
+                if p:IsA("BasePart") then
+                    total = total + 1
+                    if p.Transparency >= 0.99 or p.LocalTransparencyModifier >= 0.99 then hidden = hidden + 1 end
+                end
+            end
+        end
+        local subject = cam.CameraSubject
+        print(string.format("[Nexara] Cutscene survey %s: camType=%s subject=%s realCharHiddenParts=%d/%d",
+            tag, tostring(cam.CameraType.Name), subject and subject:GetFullName() or "nil", hidden, total))
+
+        local newUi = diffUi(uiBefore)
+        for i, line in ipairs(newUi) do
+            if i > 8 then break end
+            print("[Nexara]   new screen effect/UI since Flow press:", line)
+        end
+
+        if tag == "t+0.7s" then
+            -- ไม่เทียบกับก่อนกด (เอฟเฟกต์อาจเริ่มไปแล้ว) แต่ลิสต์ทุกอย่างเต็มจอที่เห็นอยู่ตอนนี้
+            local n = 0
+            for inst in pairs(snapshotUi()) do
+                n = n + 1
+                if n > 12 then break end
+                local extra = ""
+                if inst:IsA("GuiObject") then
+                    extra = string.format(" bgT=%.2f z=%d", inst.BackgroundTransparency, inst.ZIndex)
+                elseif inst:IsA("ScreenGui") then
+                    extra = " displayOrder=" .. tostring(inst.DisplayOrder)
+                end
+                print("[Nexara]   visible now:", inst.ClassName, inst:GetFullName() .. extra)
+            end
+        end
+
+        local camPos = cam.CFrame.Position
+        local found = {}
+        for _, m in ipairs(workspace:GetDescendants()) do
+            if m:IsA("Model") and m ~= char and not Players:GetPlayerFromCharacter(m) then
+                local head = m:FindFirstChild("Head")
+                if head and head:IsA("BasePart") and (m:FindFirstChild("UpperTorso") or m:FindFirstChild("Torso")) then
+                    local d = (head.Position - camPos).Magnitude
+                    if d < 40 then found[#found + 1] = { model = m, dist = d } end
+                end
+            end
+        end
+        table.sort(found, function(x, y) return x.dist < y.dist end)
+        for i, f in ipairs(found) do
+            if i > 6 then break end
+            local m = f.model
+            print(string.format("[Nexara]   near-camera rig #%d: %s dist=%.1f humanoid=%s",
+                i, m:GetFullName(), f.dist, tostring(m:FindFirstChildOfClass("Humanoid") ~= nil)))
+            if isMyClone(m) or genv.AvatarCopierDressAllCutsceneModels == true then dressClone(m) end
+        end
+    end
+
+    local function armCutsceneWatch()
+        reportedModels = 0
+        cutsceneUntil = os.clock() + CUTSCENE_WINDOW
+        uiBefore = snapshotUi()
+        task.spawn(function()
+            local t0 = os.clock()
+            for _, at in ipairs({ 0.2, 0.7, 1.4, 2.6, 4.2 }) do
+                local wait = at - (os.clock() - t0)
+                if wait > 0 then task.wait(wait) end
+                if os.clock() > cutsceneUntil then return end
+                pcall(surveyCutscene, string.format("t+%.1fs", at))
+                local lists = { workspace:GetChildren() }
+                if workspace.CurrentCamera then lists[#lists + 1] = workspace.CurrentCamera:GetChildren() end
+                for _, list in ipairs(lists) do
+                    for _, child in ipairs(list) do pcall(considerModel, child) end
+                end
+            end
+        end)
+    end
+
+    local wasReady, lastClick = false, 0
+    local flowActive, flowActiveSince, lastInstant = false, 0, 0
+    local lastReadyClock, earlyHoldUntil, lastEarly = 0, 0, 0
+    local keepAliveUntil = 0
+
+    -- เตรียมโมเดลชุดไว้ล่วงหน้า (แม่แบบสำหรับโคลน) ตอน Flow ใกล้เต็ม จะได้ไม่ต้องรอโหลดแอสเซ็ตตอนกด
+    local prewarmed = setmetatable({}, { __mode = "k" })
+    local function prewarmOutfit()
+        local desc = activeDescription or (activeUserId and descriptionCache[activeUserId])
+        local char = LocalPlayer.Character
+        local hum = char and char:FindFirstChildOfClass("Humanoid")
+        if not desc or not hum or prewarmed[desc] then return end
+        prewarmed[desc] = true
+        task.spawn(function()
+            pcall(function()
+                local m = createOutfitModel(desc, hum.RigType)
+                if m then m:Destroy() end
+            end)
+        end)
+    end
+
+    -- ใส่ชุดที่คัดลอกทันที (ไม่รอคัตซีนจบ) แบบนุ่ม ไม่ล้างตัวว่างก่อน แล้วให้ Outfit Guard เฝ้าต่อ
+    local function restoreNow(reason)
+        if os.clock() - lastInstant < 1.2 then return end
+        lastInstant = os.clock()
+        task.spawn(function()
+            if not activeUserId then return end
+            local waited = os.clock()
+            while respawnLoadBusy and os.clock() - waited < 1.5 do task.wait(0.05) end
+            local desc = activeDescription or descriptionCache[activeUserId]
+            local char = LocalPlayer.Character
+            if not desc or not char or not char.Parent or respawnLoadBusy then return end
+            respawnLoadBusy = true
+            activeToken = activeToken + 1
+            local token = activeToken
+            local okCall, ok, err = pcall(applyAvatarBypass, activeUserId, char, desc, token, true, true)
+            respawnLoadBusy = false
+            if not okCall then ok, err = false, ok end
+            print(string.format("[Nexara] Instant restore (%s): %s", tostring(reason), ok and "OK" or ("FAIL " .. tostring(err))))
+            if statusLabel and statusLabel.Parent then
+                statusLabel.Text = ok and ("โหลดชุดที่คัดลอกกลับทันที (" .. tostring(reason) .. ")")
+                    or ("โหลดชุดกลับไม่สำเร็จ: " .. tostring(err or "ไม่ทราบสาเหตุ"))
+            end
+        end)
+    end
+    -- ค่า Flow จริงของเกม: workspace.characters.<ชื่อเรา>.state.flow (เต็ม = 100, ถือว่าพร้อมที่ >= 99.5)
+    local FLOW_READY_AT = 99.5
+    local function getFlowValue()
+        local chars = workspace:FindFirstChild("characters")
+        local mine = chars and chars:FindFirstChild(LocalPlayer.Name)
+        local st = mine and mine:FindFirstChild("state")
+        local f = st and st:FindFirstChild("flow")
+        local v = f and tonumber(f.Value)
+        return v
+    end
+    local function cutsceneActive()
+        local cam = workspace.CurrentCamera
+        return cam ~= nil and cam.CameraType == Enum.CameraType.Scriptable
+    end
+
+    local function readFlow()
+        local v = getFlowValue()
+        if v then return v, v >= FLOW_READY_AT end
+        if not (flowLabelInst and flowLabelInst.Parent and flowLabelInst:IsDescendantOf(game)) then
+            flowLabelInst = nil
+            if os.clock() - lastScan >= 2 then
+                lastScan = os.clock()
+                flowLabelInst = findFlowLabel()
+            end
+        end
+        if not flowLabelInst then return nil, false end
+        if not flowLabelInst.Visible then return nil, false end
+        local text = flowLabelInst.Text
+        if isActivateText(text) then return 100, true end
+        local pct = parsePercent(text)
+        if pct then return pct, pct >= 100 end
+        return nil, false
+    end
+
+    -- เข้าทีม: ใส่ชุดทันที (ไม่รอ 1.6 วินาทีแบบเดิม) แล้วเปิด Guard โหมดเร็ว 10 วินาที
+    -- ถ้าเกมใส่ชุดทับทีหลัง Guard จะจับได้ภายใน ~0.15 วินาทีแล้วใส่กลับ
+    local function onTeamChangedFast()
+        appearanceGuard.fastUntil = os.clock() + 10
+        restoreNow("เข้าทีม")
+    end
+    track(LocalPlayer:GetPropertyChangedSignal("Team"):Connect(onTeamChangedFast))
+    track(LocalPlayer:GetPropertyChangedSignal("TeamColor"):Connect(onTeamChangedFast))
+
+    -- จังหวะ "กด Flow" จริง เกิดก่อนค่า state.flow ตก (ค่าตกหลังคัตซีนจบราว 9 วินาที)
+    -- จึงจับจาก: (1) ข้อความที่เกมพิมพ์ตอนเริ่ม Flow (2) การกดปุ่ม G ตอนแถบเต็ม
+    -- เงื่อนไข: แถบต้องเต็มอยู่ภายใน 3 วินาทีที่ผ่านมา กันข้อความเดียวกันที่โผล่ตอนอื่น
+    local function onFlowPressSignal(source)
+        if systemState.dead or not activeUserId then return end
+        if os.clock() - lastReadyClock > 3 then return end
+        if os.clock() - lastEarly < 12 then return end
+        lastEarly = os.clock()
+        earlyHoldUntil = os.clock() + 40
+        flowActive = true
+        flowActiveSince = os.clock()
+        appearanceGuard.keepAlive = true
+        print("[Nexara] Flow press detected (" .. tostring(source) .. ") style=" .. tostring(LocalPlayer:GetAttribute("style")) .. " -> restoring copied outfit now")
+        armCutsceneWatch()
+        restoreNow("Flow เริ่ม")
+    end
+
+    track(game:GetService("LogService").MessageOut:Connect(function(message)
+        if type(message) == "string" and message:find("no unique commentators", 1, true) then
+            onFlowPressSignal("game commentary log")
+        end
+    end))
+    track(game:GetService("UserInputService").InputBegan:Connect(function(input)
+        if input.KeyCode == FLOW_KEY then onFlowPressSignal("G key") end
+    end))
+
+    task.spawn(function()
+        while not systemState.dead do
+            task.wait(POLL)
+            if systemState.guiDestroyed and not (flowLabel and flowLabel.Parent) then
+                -- GUI ถูกลบแล้ว แต่ระบบยังทำงานต่อ (Auto Flow ใช้ได้ต่อถ้าเปิดไว้)
+            end
+            local ok, err = pcall(function()
+                local pct, ready = readFlow()
+                if ready then lastReadyClock = os.clock() end
+                if pct ~= nil and pct >= 85 then prewarmOutfit() end
+                if flowLabel and flowLabel.Parent then
+                    if pct == nil then
+                        flowLabel.Text = flowLabelInst and "FLOW: ไม่แสดงอยู่" or "FLOW: ไม่พบแถบ (เข้าแมตช์ก่อน)"
+                        flowLabel.TextColor3 = Color3.fromRGB(150, 150, 160)
+                    elseif ready then
+                        flowLabel.Text = "FLOW: 100% - พร้อมกด!"
+                        flowLabel.TextColor3 = Color3.fromRGB(120, 235, 150)
+                    else
+                        flowLabel.Text = string.format("FLOW: %s%%", tostring(math.floor(pct * 10) / 10))
+                        flowLabel.TextColor3 = Color3.fromRGB(235, 215, 120)
+                    end
+                end
+
+                -- AUTO FLOW: กดเมื่อเต็มเท่านั้น (ใช้ปุ่ม G ผ่าน VirtualInputManager แบบเดียวกับสคริปต์ของแมพ)
+                if autoFlow and ready and os.clock() - lastClick > CLICK_COOLDOWN and not cutsceneActive() then
+                    lastClick = os.clock()
+                    task.spawn(function()
+                        local pressed, how = pressFlowKey()
+                        task.wait(0.12)
+                        local _, still = readFlow()
+                        if still and not cutsceneActive() then pressed, how = pressFlowKey() end -- แตะซ้ำถ้ายังเต็มอยู่
+                        print("[Nexara] Auto Flow: pressed via", tostring(how), pressed and "OK" or "FAIL")
+                        if statusLabel and statusLabel.Parent then
+                            statusLabel.Text = pressed and "Flow เต็ม - กด G ให้แล้ว กำลังรอโหลดชุดกลับ..."
+                                or "Flow เต็ม แต่กดปุ่ม G ให้ไม่สำเร็จ (กดเองได้ จะโหลดชุดกลับให้)"
+                        end
+                        -- ถ้าผ่านไป 2 วิแล้วยังเต็มอยู่ แปลว่าปุ่มไม่ติด: ลองแตะแถบ 1 ครั้ง
+                        task.wait(2)
+                        local _, stillFull = readFlow()
+                        if autoFlow and stillFull and flowLabelInst and not cutsceneActive() then
+                            local ok2, how2 = clickGui(findClickTarget(flowLabelInst))
+                            print("[Nexara] Auto Flow: key had no effect, tapped bar via", tostring(how2), ok2 and "OK" or "FAIL")
+                        end
+                    end)
+                end
+
+                -- Flow เพิ่งถูกเปิด (เต็ม -> ลดลง) ไม่ว่าใครกด: ใส่ชุดที่คัดลอกทันที ไม่รอคัตซีน
+                if ready then
+                    if os.clock() > earlyHoldUntil then flowActive = false end
+                elseif wasReady and pct ~= nil then
+                    flowActive = true
+                    if os.clock() - flowActiveSince > 30 then flowActiveSince = os.clock() end
+                    print("[Nexara] Flow value dropped -> restoring copied outfit again")
+                    armCutsceneWatch()
+                    restoreNow("Flow เปิด")
+                elseif flowActive and pct ~= nil and pct <= 2 then
+                    -- Flow หมด: เกมจะใส่ชุดเดิมของผู้เล่นกลับ จึงใส่ชุดที่คัดลอกซ้ำอีกครั้ง
+                    flowActive = false
+                    if os.clock() - flowActiveSince > 2 then
+                        print("[Nexara] Flow ended -> restoring copied outfit")
+                        keepAliveUntil = os.clock() + 12 -- เกมใส่ชุดเดิมกลับตอนจบ: ให้ Guard เฝ้าเร็วต่ออีกพักหนึ่ง
+                        restoreNow("Flow หมด")
+                    end
+                end
+                if pct == nil then flowActive = false end
+                -- ระหว่าง Flow ให้ Outfit Guard เฝ้าต่อเนื่อง (ไม่หมดเวลาใน 20 วิ)
+                appearanceGuard.keepAlive = flowActive or os.clock() < keepAliveUntil
+                    or os.clock() < (appearanceGuard.fastUntil or 0)
+                wasReady = ready
+            end)
+            if not ok then print("[Nexara] Flow helper error:", err) end
+        end
+    end)
+end
 
 local function showDestroyConfirm() confirmOverlay.Visible = true; confirmBox.Visible = true end
 local function hideDestroyConfirm() confirmOverlay.Visible = false; confirmBox.Visible = false end
@@ -1417,6 +2071,231 @@ function waitForAppearanceSettled(char, maxWait, minWait)
     end
     return false
 end
+
+-- ==========================================
+-- OUTFIT GUARD (กันเกม/Flow/Gamepass ใส่ชุดเดิมทับชุดที่คัดลอก)
+-- หลังใส่ชุดทุกครั้ง (COPY/LOAD/รีสปอว์น/เข้า Team) เฝ้าตัวละครต่อ GUARD_WINDOW วินาที
+-- ถ้าเกมเปลี่ยน Accessory/เสื้อ/กางเกง/สีตัวทีหลัง (ตรวจจาก fingerprint ของชุด)
+-- จะรอให้เกมเปลี่ยนเสร็จก่อน GUARD_DEBOUNCE วินาที แล้วใส่ชุดที่คัดลอกไว้กลับ
+-- จำกัด GUARD_MAX_FIXES รอบต่อหนึ่งช่วงเฝ้า เพื่อไม่ให้ต่อสู้กับเกมไม่รู้จบ
+-- ==========================================
+local GUARD_WINDOW = 20
+local GUARD_DEBOUNCE = 1.2
+local GUARD_MAX_FIXES = 3
+local GUARD_FAST_DEBOUNCE = 0.12   -- ระหว่าง Flow เกมใส่ชุดทับเป็นพักๆ: แก้เร็วขึ้น
+local GUARD_MAX_FIXES_FLOW = 6
+local function guardFixCap()
+    return appearanceGuard.keepAlive and GUARD_MAX_FIXES_FLOW or GUARD_MAX_FIXES
+end
+
+local guardState = {
+    char = nil,        -- ตัวละครที่กำลังเฝ้า
+    conns = {},        -- connection ของตัวละครนั้น
+    good = nil,        -- fingerprint ของชุดที่ถูกต้อง
+    ready = false,     -- true เมื่อชุดนิ่งแล้ว (ก่อนหน้านั้นไม่ตัดสินว่าเกมแก้ชุด)
+    untilClock = 0,
+    fixes = 0,
+    armSerial = 0,
+    changeSerial = 0,
+    fixing = false,
+}
+
+local function setGuardStatus(text)
+    if systemState.guiDestroyed then return end
+    if statusLabel and statusLabel.Parent then statusLabel.Text = text end
+end
+
+local function appearanceFingerprint(char)
+    local parts = {}
+    for _, obj in ipairs(char:GetChildren()) do
+        pcall(function()
+            if obj:IsA("Accessory") then
+                local handle = obj:FindFirstChild("Handle")
+                local mesh, tex = "", ""
+                if handle then
+                    if handle:IsA("MeshPart") then
+                        mesh, tex = tostring(handle.MeshId), tostring(handle.TextureID)
+                    else
+                        local sm = handle:FindFirstChildOfClass("SpecialMesh")
+                        if sm then mesh, tex = tostring(sm.MeshId), tostring(sm.TextureId) end
+                    end
+                end
+                parts[#parts + 1] = "A:" .. obj.Name .. ":" .. mesh .. ":" .. tex
+            elseif obj:IsA("Shirt") then
+                parts[#parts + 1] = "S:" .. tostring(obj.ShirtTemplate)
+            elseif obj:IsA("Pants") then
+                parts[#parts + 1] = "P:" .. tostring(obj.PantsTemplate)
+            elseif obj:IsA("ShirtGraphic") then
+                parts[#parts + 1] = "G:" .. tostring(obj.Graphic)
+            elseif obj:IsA("BodyColors") then
+                parts[#parts + 1] = "B:" .. tostring(obj.HeadColor3) .. tostring(obj.TorsoColor3)
+                    .. tostring(obj.LeftArmColor3) .. tostring(obj.RightArmColor3)
+                    .. tostring(obj.LeftLegColor3) .. tostring(obj.RightLegColor3)
+            end
+        end)
+    end
+    table.sort(parts)
+    return table.concat(parts, "|")
+end
+
+local function guardDescription()
+    return activeDescription or (activeUserId and descriptionCache[activeUserId]) or nil
+end
+
+local function outfitLooksWrong(desc, char)
+    return isMissingAccessories(desc, char) or not (appearanceMatches(desc, char, false))
+end
+
+local function disarmGuard()
+    for _, conn in ipairs(guardState.conns) do pcall(function() conn:Disconnect() end) end
+    table.clear(guardState.conns)
+    guardState.char = nil
+    guardState.good = nil
+    guardState.ready = false
+end
+
+local function guardReapply(char, reason)
+    if guardState.fixing then return end
+    if guardState.fixes >= guardFixCap() then
+        print("[Nexara] Outfit Guard: reached " .. guardFixCap() .. " re-applies, giving up for this window")
+        setGuardStatus("เกมเปลี่ยนชุดซ้ำหลายครั้ง - หยุดใส่ชุดกลับอัตโนมัติแล้ว (กด LOAD เพื่อใส่ใหม่)")
+        return
+    end
+    local desc = guardDescription()
+    if not desc or not activeUserId then return end
+    local waited = os.clock()
+    while respawnLoadBusy and os.clock() - waited < 3 do task.wait(0.1) end
+    if respawnLoadBusy or char ~= LocalPlayer.Character or not char.Parent then return end
+
+    guardState.fixing = true
+    guardState.fixes = guardState.fixes + 1
+    local fixesUsed = guardState.fixes
+    respawnLoadBusy = true
+    activeToken = activeToken + 1
+    local token = activeToken
+    -- รอบแรกใส่แบบนุ่ม (ไม่ล้างตัวว่างก่อน) เพื่อไม่ให้ตัวละครกะพริบ รอบถัดไปค่อยล้างเต็ม
+    local okCall, ok, err = pcall(applyAvatarBypass, activeUserId, char, desc, token, true, fixesUsed == 1)
+    respawnLoadBusy = false
+    guardState.fixing = false
+    if not okCall then ok, err = false, ok end
+    -- applyAvatarBypass เรียก armAppearanceGuard ซ้ำเอง: คืนจำนวนรอบที่ใช้ไปแล้ว
+    guardState.fixes = math.max(guardState.fixes, fixesUsed)
+    print(string.format("[Nexara] Outfit Guard: %s -> re-applied %s (%d/%d)", tostring(reason), ok and "OK" or "FAIL", fixesUsed, guardFixCap()))
+    if ok then
+        setGuardStatus("🛡️ เกมเปลี่ยนชุดทับ - ใส่ชุดที่คัดลอกกลับมาแล้ว (" .. fixesUsed .. "/" .. guardFixCap() .. ")")
+    else
+        setGuardStatus("🛡️ ใส่ชุดกลับไม่สำเร็จ: " .. tostring(err or "ไม่ทราบสาเหตุ"))
+    end
+end
+
+-- ลายเซ็นของ Accessory บนตัว (ชื่อ+mesh) ใช้เทียบ "ชุดที่ควรเป็น" กับ "ชุดที่อยู่บนตัวจริง"
+-- (appearanceMatches ขึ้น Shirt ไม่ตรงเสมอเมื่อใส่ผ่านทางสำรอง จึงใช้ตัดสินไม่ได้)
+local function accessorySignature(model)
+    local parts = {}
+    for _, obj in ipairs(model:GetChildren()) do
+        if obj:IsA("Accessory") then
+            local handle = obj:FindFirstChild("Handle")
+            local mesh = ""
+            if handle then
+                if handle:IsA("MeshPart") then
+                    mesh = tostring(handle.MeshId)
+                else
+                    local sm = handle:FindFirstChildOfClass("SpecialMesh")
+                    if sm then mesh = tostring(sm.MeshId) end
+                end
+            end
+            parts[#parts + 1] = obj.Name .. ":" .. mesh
+        end
+    end
+    table.sort(parts)
+    return table.concat(parts, "|"), #parts
+end
+
+local function expectedAccessorySignature(desc, char)
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    local okM, model = pcall(createOutfitModel, desc, hum and hum.RigType or Enum.HumanoidRigType.R15)
+    if not okM or not model then return nil end
+    local sig, n = accessorySignature(model)
+    pcall(function() model:Destroy() end)
+    return sig, n
+end
+
+function armAppearanceGuard(char)
+    if systemState.dead or not char or not char.Parent then return end
+    if not activeUserId or not guardDescription() then return end
+
+    local sameChar = guardState.char == char
+    local keepFixes = guardState.fixing and sameChar
+    if not sameChar then disarmGuard() end
+
+    guardState.char = char
+    guardState.untilClock = os.clock() + GUARD_WINDOW
+    guardState.ready = false
+    if not keepFixes then guardState.fixes = 0 end
+    guardState.armSerial = guardState.armSerial + 1
+    local myArm = guardState.armSerial
+
+    if not sameChar then
+        local function onChange(child)
+            if systemState.dead or guardState.char ~= char or not appearanceGuard.enabled then return end
+            if not guardState.ready or (os.clock() > guardState.untilClock and not appearanceGuard.keepAlive) then return end
+            if appearanceGuard.suspended > 0 or respawnLoadBusy or guardState.fixing then return end
+            local relevant = false
+            pcall(function()
+                relevant = child:IsA("Accessory") or child:IsA("Shirt") or child:IsA("Pants")
+                    or child:IsA("BodyColors") or child:IsA("ShirtGraphic")
+            end)
+            if not relevant then return end
+
+            guardState.changeSerial = guardState.changeSerial + 1
+            local mySerial = guardState.changeSerial
+            task.delay(appearanceGuard.keepAlive and GUARD_FAST_DEBOUNCE or GUARD_DEBOUNCE, function()
+                if systemState.dead or not appearanceGuard.enabled or mySerial ~= guardState.changeSerial then return end
+                if guardState.char ~= char or not char.Parent or char ~= LocalPlayer.Character then return end
+                if (os.clock() > guardState.untilClock and not appearanceGuard.keepAlive) or not guardState.ready then return end
+                if appearanceGuard.suspended > 0 or respawnLoadBusy or guardState.fixing then return end
+                if not activeUserId then return end
+                local now = appearanceFingerprint(char)
+                if guardState.good and now == guardState.good then return end
+                guardReapply(char, "game changed outfit")
+            end)
+        end
+        guardState.conns[#guardState.conns + 1] = track(char.ChildAdded:Connect(onChange))
+        guardState.conns[#guardState.conns + 1] = track(char.ChildRemoved:Connect(onChange))
+    end
+
+    -- รอให้ชุดที่เพิ่งใส่นิ่งก่อน แล้วจดจำ fingerprint ว่า "ถูกต้อง"
+    task.spawn(function()
+        waitForAppearanceSettled(char, 1.0, 0.15)
+        if systemState.dead or myArm ~= guardState.armSerial or guardState.char ~= char or not char.Parent then return end
+        local desc = guardDescription()
+        if desc then
+            local expected, expectedN = expectedAccessorySignature(desc, char)
+            local actual, actualN = accessorySignature(char)
+            local mismatch = expected ~= nil and expected ~= actual
+            print(string.format("[Nexara] Outfit check: expectedAccessories=%s actualAccessories=%d mismatch=%s style=%s",
+                tostring(expectedN), actualN, tostring(mismatch), tostring(LocalPlayer:GetAttribute("style"))))
+            if mismatch and appearanceGuard.enabled and guardState.fixes < guardFixCap()
+                and appearanceGuard.suspended == 0 and not respawnLoadBusy and char == LocalPlayer.Character then
+                -- ชุดบนตัวไม่ตรงกับชุดที่คัดลอก (เช่น เกมเติม accessory ทับระหว่างที่เรากำลังใส่): ใส่ซ้ำทันที
+                guardReapply(char, string.format("accessories differ (expected %s, found %d)", tostring(expectedN), actualN))
+                return
+            end
+        end
+        guardState.good = appearanceFingerprint(char)
+        guardState.ready = true
+    end)
+end
+
+-- เข้า Team/Flow: เปิดช่วงเฝ้าชุดใหม่ แม้เกมจะใส่ชุดทับหลังจากตอนที่เรากู้ชุดรอบแรกไปแล้ว
+local function extendGuardOnTeamChange()
+    if guardState.char and guardState.char == LocalPlayer.Character then
+        guardState.untilClock = os.clock() + GUARD_WINDOW
+        guardState.fixes = 0
+    end
+end
+track(LocalPlayer:GetPropertyChangedSignal("Team"):Connect(extendGuardOnTeamChange))
+track(LocalPlayer:GetPropertyChangedSignal("TeamColor"):Connect(extendGuardOnTeamChange))
 
 local function handleCharacterReady(char)
     -- CharacterAdded ต้องทำงานกับโมเดลของ LocalPlayer เท่านั้น
