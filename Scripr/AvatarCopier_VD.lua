@@ -64,7 +64,7 @@ end)
 -- ==========================================
 -- SAVE / LOAD PERSISTENCE
 -- ==========================================
-local SAVE_FOLDER = "AvatarCopier"
+local SAVE_FOLDER = "AvatarCopier (VD)"
 local LEGACY_FILE = SAVE_FOLDER .. "/saved_avatar.txt"
 local SLOT_COUNT = 10
 local SETTINGS_FILE = SAVE_FOLDER .. "/autoload_settings.json"
