@@ -581,7 +581,7 @@ Seg(Logo, 17, 21, 7, 2.5, 0)
 
 Label({
 	Parent = LogoArea, Position = UDim2.fromOffset(56, 15), Size = UDim2.fromOffset(110, 16),
-	RichText = true, Font = T.Bold, TextSize = 15, Text = '<font color="#EB2646">SPECTRA</font>  UI',
+	RichText = true, Font = T.Bold, TextSize = 15, Text = '<font color="#EB2646">Nova</font>  HUB',
 })
 Label({
 	Parent = LogoArea, Position = UDim2.fromOffset(56, 32), Size = UDim2.fromOffset(110, 10),
