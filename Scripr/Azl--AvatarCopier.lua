@@ -69,19 +69,31 @@ end)
 -- ==========================================
 -- SAVE / LOAD PERSISTENCE
 -- ==========================================
-local SAVE_FOLDER = "AvatarCopier (Azl)"
+local ROOT_FOLDER = "AvatarCopier"
+local SAVE_FOLDER = ROOT_FOLDER .. "/AvatarCopier (Azl)"
+-- เก็บ path เดิมไว้สำหรับอ่านข้อมูลเก่าที่บันทึกก่อนย้ายเข้าโฟลเดอร์หลัก
+local OLD_SAVE_FOLDER = "AvatarCopier (Azl)"
 local LEGACY_FILE = SAVE_FOLDER .. "/saved_avatar.txt"
+local OLD_LEGACY_FILE = OLD_SAVE_FOLDER .. "/saved_avatar.txt"
 local SLOT_COUNT = 5
 local SETTINGS_FILE = SAVE_FOLDER .. "/autoload_settings.json"
+local OLD_SETTINGS_FILE = OLD_SAVE_FOLDER .. "/autoload_settings.json"
 local autoLoadEnabled = false
 local autoLoadSlot = 1
 local ensureSaveFolder
 
 local function loadAutoLoadSettings()
+    -- สร้างโฟลเดอร์แม่และโฟลเดอร์ของสคริปต์เอง แม้รันไฟล์นี้โดยไม่ผ่าน Loader
+    ensureSaveFolder()
     if not readfile or not isfile then return end
-    local okExists, exists = pcall(isfile, SETTINGS_FILE)
+    local settingsPath = SETTINGS_FILE
+    local okExists, exists = pcall(isfile, settingsPath)
+    if not (okExists and exists) then
+        settingsPath = OLD_SETTINGS_FILE
+        okExists, exists = pcall(isfile, settingsPath)
+    end
     if not okExists or not exists then return end
-    local okRead, content = pcall(readfile, SETTINGS_FILE)
+    local okRead, content = pcall(readfile, settingsPath)
     if not okRead or type(content) ~= "string" then return end
     local okDecode, data = pcall(function() return HttpService:JSONDecode(content) end)
     if okDecode and type(data) == "table" then
@@ -106,21 +118,48 @@ local function slotFile(slot) return SAVE_FOLDER .. "/slot_" .. tostring(slot or
 local function slotReadPath(slot)
     slot = slot or 1
     if isfile then
-        local okMain, has = pcall(isfile, slotFile(slot))
-        if okMain and has then return slotFile(slot) end
+        local currentPath = slotFile(slot)
+        local okMain, has = pcall(isfile, currentPath)
+        if okMain and has then return currentPath end
+
+        -- อ่าน Slot จากตำแหน่งเดิมได้ด้วย เพื่อไม่ให้ข้อมูลเก่าหายหลังย้ายโฟลเดอร์
+        local oldSlotPath = OLD_SAVE_FOLDER .. "/slot_" .. tostring(slot) .. ".txt"
+        local okOldSlot, hasOldSlot = pcall(isfile, oldSlotPath)
+        if okOldSlot and hasOldSlot then return oldSlotPath end
+
         if slot == 1 then
-            local okOld, hasOld = pcall(isfile, LEGACY_FILE)
-            if okOld and hasOld then return LEGACY_FILE end
+            local okLegacy, hasLegacy = pcall(isfile, LEGACY_FILE)
+            if okLegacy and hasLegacy then return LEGACY_FILE end
+            local okOldLegacy, hasOldLegacy = pcall(isfile, OLD_LEGACY_FILE)
+            if okOldLegacy and hasOldLegacy then return OLD_LEGACY_FILE end
         end
     end
     return nil
 end
 local function slotHasData(slot) return slotReadPath(slot) ~= nil end
 
-function ensureSaveFolder()
-    if makefolder and isfolder then
-        if not isfolder(SAVE_FOLDER) then pcall(makefolder, SAVE_FOLDER) end
+ensureSaveFolder = function()
+    if type(makefolder) ~= "function" then return false end
+
+    local function ensureFolder(path)
+        if type(isfolder) == "function" then
+            local okExists, exists = pcall(isfolder, path)
+            if okExists and exists then return true end
+        end
+
+        local okMake = pcall(makefolder, path)
+        if okMake then return true end
+
+        -- บาง Executor แจ้ง error เมื่อโฟลเดอร์มีอยู่แล้ว จึงตรวจซ้ำก่อนถือว่าล้มเหลว
+        if type(isfolder) == "function" then
+            local okCheck, exists = pcall(isfolder, path)
+            if okCheck and exists then return true end
+        end
+        return false
     end
+
+    if not ensureFolder(ROOT_FOLDER) then return false end
+    return ensureFolder(SAVE_FOLDER)
 end
 
 loadAutoLoadSettings()
